@@ -1,0 +1,30 @@
+{
+    "datasetType": "asr-corpus",
+    "languages": {
+        "sourceLanguage": "en"
+    },
+    "collectionSource": [
+        "IITM-external"
+    ],
+    "domain": [
+        "education"
+    ],
+    "license": "cc-by-4.0",
+    "submitter": {
+        "name": "ekstep",
+        "oauthId": {
+            "oauthId": "ekstepspeechrecognition@thoughtworks.com",
+            "provider": "ekstep"
+        },
+        "team": [
+            {
+                "name": "ekstep",
+                "oauthId": {
+                    "oauthId": "ekstepspeechrecognition@thoughtworks.com",
+                    "provider": "ekstep"
+                }
+            }
+        ]
+    },
+    "format": "wav"
+}

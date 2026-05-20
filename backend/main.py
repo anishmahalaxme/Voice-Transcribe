@@ -24,6 +24,7 @@ except ImportError:
     print("WARNING: imageio-ffmpeg not installed. Make sure ffmpeg is in system PATH.")
 
 import whisper
+from transformers import WhisperForConditionalGeneration, WhisperProcessor
 import numpy as np
 import torch
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, WebSocket, WebSocketDisconnect
@@ -117,7 +118,8 @@ def get_all_transcriptions(limit: int = 50):
 # ──────────────────────────────────────────────
 
 # Cache loaded models to avoid reloading
-_models = {}
+_models = {}          # OpenAI whisper models (baseline)
+_hf_models = {}       # HuggingFace models (adapted)
 
 def get_model(model_type: str):
     """
@@ -135,30 +137,105 @@ def get_model(model_type: str):
         return model
 
     elif model_type == "adapted":
-        # Check if adapted model weights exist
+        # Adapted model was trained with HuggingFace WhisperForConditionalGeneration.
+        # Its state_dict keys (e.g. 'model.encoder.conv1.weight') are incompatible
+        # with OpenAI whisper keys (e.g. 'encoder.conv1.weight'), so we MUST load it
+        # back through HuggingFace — the same library used during training.
         adapted_model_path = ADAPTED_MODEL_DIR / "pytorch_model.bin"
         if adapted_model_path.exists():
-            print(f"Loading adapted Whisper model from {ADAPTED_MODEL_DIR}...")
-            model = whisper.load_model(WHISPER_MODEL_SIZE, device=DEVICE)
-            # Load fine-tuned weights
-            state_dict = torch.load(
-                str(adapted_model_path),
-                map_location=DEVICE,
-                weights_only=True
-            )
-            model.load_state_dict(state_dict, strict=False)
-            _models["adapted"] = model
-            return model
+            return get_hf_model()   # returns (hf_model, hf_processor) via HF cache
         else:
-            # Fall back to baseline if adapted model not available
             print(
                 "WARNING: Adapted model weights not found at "
-                f"{adapted_model_path}. Falling back to baseline model. "
-                "Run the fine-tuning notebook to generate adapted weights."
+                f"{adapted_model_path}. Falling back to baseline model."
             )
             return get_model("baseline")
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
+
+
+def get_hf_model():
+    """
+    Load and cache the HuggingFace WhisperForConditionalGeneration adapted model.
+    This uses the same framework as training so state_dict keys match exactly.
+    Returns (model, processor) tuple.
+    """
+    if "adapted" in _hf_models:
+        return _hf_models["adapted"]
+
+    HF_MODEL_NAME = f"openai/whisper-{WHISPER_MODEL_SIZE}"
+    adapted_model_path = ADAPTED_MODEL_DIR / "pytorch_model.bin"
+
+    print(f"Loading HuggingFace processor from '{HF_MODEL_NAME}'...")
+    processor = WhisperProcessor.from_pretrained(
+        HF_MODEL_NAME, language="english", task="transcribe"
+    )
+
+    print(f"Loading HuggingFace base model from '{HF_MODEL_NAME}'...")
+    hf_model = WhisperForConditionalGeneration.from_pretrained(HF_MODEL_NAME)
+
+    print(f"Applying fine-tuned weights from {adapted_model_path}...")
+    state_dict = torch.load(
+        str(adapted_model_path),
+        map_location=DEVICE,
+        weights_only=True,
+    )
+    # strict=True ensures every key matches — confirms the weights are genuinely applied
+    missing, unexpected = hf_model.load_state_dict(state_dict, strict=True)
+    if missing:
+        print(f"WARNING: Missing keys in state_dict: {missing[:5]}")
+    if unexpected:
+        print(f"WARNING: Unexpected keys in state_dict: {unexpected[:5]}")
+
+    hf_model = hf_model.to(DEVICE)
+    hf_model.eval()
+
+    print("Adapted HuggingFace model loaded successfully.")
+    _hf_models["adapted"] = (hf_model, processor)
+    return _hf_models["adapted"]
+
+
+def transcribe_hf_full(file_path: str) -> dict:
+    """
+    Transcribe using the HuggingFace adapted model.
+    Handles files of any length by chunking through the HF pipeline.
+    """
+    hf_model, processor = get_hf_model()
+
+    # Load audio at 16 kHz (required by Whisper)
+    audio, _ = librosa.load(os.path.abspath(file_path), sr=16000, mono=True)
+
+    # Process in 30-second chunks (Whisper's native window)
+    chunk_size = 16000 * 30  # 30 seconds at 16 kHz
+    transcriptions = []
+
+    for start in range(0, len(audio), chunk_size):
+        chunk = audio[start: start + chunk_size]
+        if len(chunk) < 1600:   # skip chunks shorter than 0.1 s
+            continue
+        inputs = processor(
+            chunk,
+            sampling_rate=16000,
+            return_tensors="pt"
+        ).to(DEVICE)
+        with torch.no_grad():
+            predicted_ids = hf_model.generate(
+                **inputs,
+                language="english",
+                task="transcribe",
+                forced_decoder_ids=None,
+            )
+        text = processor.batch_decode(predicted_ids, skip_special_tokens=True)[0].strip()
+        if text:
+            transcriptions.append(text)
+
+    full_text = " ".join(transcriptions).strip()
+    
+    # Fix the ALL CAPS formatting from the IITM dataset
+    if full_text.isupper():
+        full_text = full_text.capitalize()
+        
+    return {"text": full_text, "language": "en", "segments": []}
 
 
 def transcribe_audio(file_path: str, model_type: str = "baseline") -> dict:
@@ -256,7 +333,8 @@ async def health_check():
     return {
         "status": "ok",
         "device": DEVICE,
-        "models_loaded": list(_models.keys()),
+        "openai_whisper_models_loaded": list(_models.keys()),
+        "hf_models_loaded": list(_hf_models.keys()),
         "adapted_model_available": (ADAPTED_MODEL_DIR / "pytorch_model.bin").exists(),
     }
 
@@ -285,9 +363,12 @@ async def transcribe(
         with open(file_path, "wb") as f:
             f.write(content)
 
-        # Transcribe
+        # Transcribe — adapted uses HuggingFace pipeline, baseline uses OpenAI whisper
         start_time = time.time()
-        result = transcribe_audio_full(str(file_path), model_type)
+        if model_type == "adapted":
+            result = transcribe_hf_full(str(file_path))
+        else:
+            result = transcribe_audio_full(str(file_path), model_type)
         processing_time = round(time.time() - start_time, 2)
 
         # Save record
@@ -348,9 +429,12 @@ async def evaluate(
         with open(file_path, "wb") as f:
             f.write(content)
 
-        # Transcribe
+        # Transcribe — adapted uses HuggingFace pipeline, baseline uses OpenAI whisper
         start_time = time.time()
-        result = transcribe_audio_full(str(file_path), model_type)
+        if model_type == "adapted":
+            result = transcribe_hf_full(str(file_path))
+        else:
+            result = transcribe_audio_full(str(file_path), model_type)
         processing_time = round(time.time() - start_time, 2)
 
         # Calculate WER
